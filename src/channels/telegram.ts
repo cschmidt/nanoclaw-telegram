@@ -42,14 +42,21 @@ async function sendTelegramMessage(
 
 export class TelegramChannel implements Channel {
   name = 'telegram';
+  knownJids = new Set<string>();
 
   private bot: Bot | null = null;
   private opts: TelegramChannelOpts;
   private botToken: string;
+  public botName: string;
 
-  constructor(botToken: string, opts: TelegramChannelOpts) {
+  constructor(
+    botToken: string,
+    opts: TelegramChannelOpts,
+    botName = 'primary',
+  ) {
     this.botToken = botToken;
     this.opts = opts;
+    this.botName = botName;
   }
 
   async connect(): Promise<void> {
@@ -80,6 +87,7 @@ export class TelegramChannel implements Channel {
       if (ctx.message.text.startsWith('/')) return;
 
       const chatJid = `tg:${ctx.chat.id}`;
+      this.knownJids.add(chatJid);
       let content = ctx.message.text;
       const timestamp = new Date(ctx.message.date * 1000).toISOString();
       const senderName =
@@ -150,6 +158,7 @@ export class TelegramChannel implements Channel {
     // Handle non-text messages with placeholders so the agent knows something was sent
     const storeNonText = (ctx: any, placeholder: string) => {
       const chatJid = `tg:${ctx.chat.id}`;
+      this.knownJids.add(chatJid);
       const group = this.opts.registeredGroups()[chatJid];
       if (!group) return;
 
@@ -197,12 +206,12 @@ export class TelegramChannel implements Channel {
     });
 
     // Start polling — returns a Promise that resolves when started
-    return new Promise<void>((resolve) => {
+    await new Promise<void>((resolve) => {
       this.bot!.start({
         onStart: (botInfo) => {
           logger.info(
             { username: botInfo.username, id: botInfo.id },
-            'Telegram bot connected',
+            `Telegram bot connected (${this.botName})`,
           );
           console.log(`\n  Telegram bot: @${botInfo.username}`);
           console.log(
@@ -212,6 +221,20 @@ export class TelegramChannel implements Channel {
         },
       });
     });
+
+    // Probe registered groups to discover which chats this bot serves
+    const groups = this.opts.registeredGroups();
+    for (const jid of Object.keys(groups)) {
+      if (!jid.startsWith('tg:')) continue;
+      try {
+        const numericId = jid.replace(/^tg:/, '');
+        await this.bot!.api.getChat(numericId);
+        this.knownJids.add(jid);
+        logger.debug({ jid, botName: this.botName }, 'Bot serves this chat');
+      } catch {
+        // Bot doesn't have access — expected in multi-bot setups
+      }
+    }
   }
 
   async sendMessage(jid: string, text: string): Promise<void> {
@@ -269,13 +292,118 @@ export class TelegramChannel implements Channel {
   }
 }
 
+/**
+ * Multi-bot wrapper: registers as a single 'telegram' channel but routes
+ * messages to the correct sub-bot based on which bot serves each chat.
+ * Each bot polls independently; outbound messages route to the bot whose
+ * knownJids contains the target JID, falling back to the primary bot.
+ */
+export class TelegramMultiBot implements Channel {
+  name = 'telegram';
+
+  private primary: TelegramChannel;
+  private bots: TelegramChannel[];
+
+  constructor(primary: TelegramChannel, extras: TelegramChannel[]) {
+    this.primary = primary;
+    this.bots = [primary, ...extras];
+  }
+
+  async connect(): Promise<void> {
+    await Promise.all(this.bots.map((b) => b.connect()));
+    logger.info(
+      { count: this.bots.length, names: this.bots.map((b) => b.botName) },
+      'Telegram multi-bot connected',
+    );
+  }
+
+  async sendMessage(jid: string, text: string): Promise<void> {
+    const bot = this.findBotForJid(jid);
+    return bot.sendMessage(jid, text);
+  }
+
+  isConnected(): boolean {
+    return this.bots.some((b) => b.isConnected());
+  }
+
+  ownsJid(jid: string): boolean {
+    return jid.startsWith('tg:');
+  }
+
+  async disconnect(): Promise<void> {
+    await Promise.all(this.bots.map((b) => b.disconnect()));
+  }
+
+  async setTyping(jid: string, isTyping: boolean): Promise<void> {
+    const bot = this.findBotForJid(jid);
+    return bot.setTyping(jid, isTyping);
+  }
+
+  private findBotForJid(jid: string): TelegramChannel {
+    const match = this.bots.find((b) => b.knownJids.has(jid));
+    if (match) return match;
+    logger.debug({ jid }, 'No bot has seen this JID, falling back to primary');
+    return this.primary;
+  }
+}
+
 registerChannel('telegram', (opts: ChannelOpts) => {
-  const envVars = readEnvFile(['TELEGRAM_BOT_TOKEN']);
+  const envVars = readEnvFile(['TELEGRAM_BOT_TOKEN', 'TELEGRAM_EXTRA_BOTS']);
   const token =
     process.env.TELEGRAM_BOT_TOKEN || envVars.TELEGRAM_BOT_TOKEN || '';
   if (!token) {
     logger.warn('Telegram: TELEGRAM_BOT_TOKEN not set');
     return null;
   }
-  return new TelegramChannel(token, opts);
+
+  // Parse extra bots: "NAME|TOKEN,NAME|TOKEN,..."
+  // Pipe separator because Telegram tokens contain colons.
+  const extraBotsRaw =
+    process.env.TELEGRAM_EXTRA_BOTS || envVars.TELEGRAM_EXTRA_BOTS || '';
+
+  if (!extraBotsRaw) {
+    return new TelegramChannel(token, opts);
+  }
+
+  const primary = new TelegramChannel(token, opts, 'primary');
+  const extras: TelegramChannel[] = [];
+
+  for (const entry of extraBotsRaw.split(',')) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const pipeIdx = trimmed.indexOf('|');
+    if (pipeIdx === -1) {
+      logger.warn(
+        { entry: trimmed },
+        'TELEGRAM_EXTRA_BOTS: invalid format, expected NAME|token',
+      );
+      continue;
+    }
+    const name = trimmed.slice(0, pipeIdx).trim();
+    const botToken = trimmed.slice(pipeIdx + 1).trim();
+    if (!name || !botToken) {
+      logger.warn(
+        { entry: trimmed },
+        'TELEGRAM_EXTRA_BOTS: empty name or token',
+      );
+      continue;
+    }
+    extras.push(new TelegramChannel(botToken, opts, name));
+  }
+
+  if (extras.length === 0) {
+    logger.warn(
+      'TELEGRAM_EXTRA_BOTS set but no valid entries, using single bot',
+    );
+    return new TelegramChannel(token, opts);
+  }
+
+  logger.info(
+    {
+      count: extras.length + 1,
+      names: ['primary', ...extras.map((b) => b.botName)],
+    },
+    'Telegram multi-bot mode enabled',
+  );
+  return new TelegramMultiBot(primary, extras);
 });
